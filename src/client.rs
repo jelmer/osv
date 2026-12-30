@@ -62,11 +62,20 @@ pub enum Request {
     PackageQuery { version: Version, package: Package },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-enum Response {
-    Vulnerabilities { vulns: Vec<Vulnerability> },
-    NoResult(serde_json::Value),
+/// A request for one page of the results.
+#[derive(Debug, Serialize)]
+struct PageRequest<'a> {
+    #[serde(flatten)]
+    request: &'a Request,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Response {
+    #[serde(default)]
+    vulns: Vec<Vulnerability>,
+    next_page_token: Option<String>,
 }
 
 /// ApiError is the common error type when a request is rejected
@@ -133,15 +142,20 @@ impl From<reqwest::Error> for ApiError {
 ///
 ///
 pub async fn query(q: &Request) -> Result<Option<Vec<Vulnerability>>, ApiError> {
-    let client = reqwest::Client::new();
-    let res = client
-        .post("https://api.osv.dev/v1/query")
-        .json(q)
-        .send()
-        .await?;
+    query_url("https://api.osv.dev/v1/query", q).await
+}
 
-    match res.status() {
-        StatusCode::NOT_FOUND => {
+async fn query_url(url: &str, q: &Request) -> Result<Option<Vec<Vulnerability>>, ApiError> {
+    let client = reqwest::Client::new();
+    let mut vulns = Vec::new();
+    let mut page_token = None;
+    loop {
+        let request = PageRequest {
+            request: q,
+            page_token,
+        };
+        let res = client.post(url).json(&request).send().await?;
+        if res.status() == StatusCode::NOT_FOUND {
             let err = match q {
                 Request::PackageQuery {
                     version: _,
@@ -153,14 +167,13 @@ pub async fn query(q: &Request) -> Result<Option<Vec<Vulnerability>>, ApiError> 
                     format!("commit - `{}`", c)
                 }
             };
-            Err(ApiError::NotFound(err))
+            return Err(ApiError::NotFound(err));
         }
-        _ => {
-            let vulns: Response = res.json().await?;
-            match vulns {
-                Response::Vulnerabilities { vulns: vs } => Ok(Some(vs)),
-                _ => Ok(None),
-            }
+        let page: Response = res.error_for_status()?.json().await?;
+        vulns.extend(page.vulns);
+        page_token = page.next_page_token;
+        if page_token.is_none() {
+            return Ok((!vulns.is_empty()).then_some(vulns));
         }
     }
 }
@@ -266,7 +279,7 @@ pub async fn vulnerability(vuln_id: &str) -> Result<Vulnerability, ApiError> {
     if res.status() == StatusCode::NOT_FOUND {
         Err(ApiError::NotFound(vuln_id.to_string()))
     } else {
-        let vuln: Vulnerability = res.json().await?;
+        let vuln: Vulnerability = res.error_for_status()?.json().await?;
         Ok(vuln)
     }
 }
@@ -274,6 +287,94 @@ pub async fn vulnerability(vuln_id: &str) -> Result<Vulnerability, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Serve responses, one for each request. Returns the URL, and the requests.
+    async fn serve(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let requests = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    stream.read_buf(&mut request).await.unwrap();
+                    let text = String::from_utf8_lossy(&request);
+                    let body = text.split_once("\r\n\r\n").map(|(_, body)| body);
+                    if let Some(Ok(body)) = body.map(serde_json::from_str) {
+                        requests.push(body);
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        (url, requests)
+    }
+
+    fn jinja2() -> Request {
+        Request::PackageQuery {
+            version: Version::from("2.4.1"),
+            package: Package {
+                name: "jinja2".to_string(),
+                ecosystem: Ecosystem::PyPI,
+                purl: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn test_query_error() {
+        let body = r#"{"code":8,"message":"rate limited"}"#;
+        for status in [
+            "400 Bad Request",
+            "429 Too Many Requests",
+            "503 Unavailable",
+        ] {
+            let (url, _) = serve(vec![(status, body)]).await;
+            let result = query_url(&url, &jinja2()).await;
+            assert!(matches!(result, Err(ApiError::RequestFailed(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_query_no_result() {
+        let (url, _) = serve(vec![("200 OK", "{}")]).await;
+        assert!(query_url(&url, &jinja2()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_query_pages() {
+        let first = r#"{"vulns":[{"id":"A-1","modified":"2026-01-01T00:00:00Z"}],
+            "next_page_token":"abc"}"#;
+        let second = r#"{"vulns":[{"id":"A-2","modified":"2026-01-01T00:00:00Z"}]}"#;
+        let (url, requests) = serve(vec![("200 OK", first), ("200 OK", second)]).await;
+
+        let vulns = query_url(&url, &jinja2()).await.unwrap().unwrap();
+
+        let ids: Vec<_> = vulns.iter().map(|vuln| vuln.id.as_str()).collect();
+        assert_eq!(ids, ["A-1", "A-2"]);
+        let package = serde_json::json!({"name": "jinja2", "ecosystem": "PyPI"});
+        assert_eq!(
+            requests.await.unwrap(),
+            [
+                serde_json::json!({"version": "2.4.1", "package": package}),
+                serde_json::json!({
+                    "version": "2.4.1", "package": package, "page_token": "abc"
+                }),
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn test_package_query() {
@@ -328,8 +429,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_invalid_commit() {
-        let res = query_commit("zzzz").await.unwrap();
-        assert!(res.is_none());
+        let res = query_commit("zzzz").await;
+        assert!(matches!(res, Err(ApiError::RequestFailed(_))));
     }
 
     #[tokio::test]
